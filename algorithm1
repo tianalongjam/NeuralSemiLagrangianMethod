@@ -1,0 +1,365 @@
+"""
+Neural Semi-Lagrangian (NSL) Method — Algorithm 1
+==================================================
+Based on: "Neural semi-Lagrangian method for high-dimensional advection-diffusion problems"
+          Franck, Michel-Dansac, Navoret, Vigon (2025)
+
+Solves the parametric advection equation:
+    du/dt + a(t, x, mu) . grad(u) = 0
+    u(0, x, mu) = u0(x, mu)
+
+The solution u is represented at each time step by a neural network u_{theta}(x, mu).
+Rather than solving a PDE residual, we fit the network to values backtracked
+along characteristic curves from the previous time step.
+"""
+
+import torch
+import torch.nn as nn
+import numpy as np
+from typing import Callable, List, Optional, Tuple
+
+
+# ==============================================================================
+# 1. Neural network  u_theta(x, mu)
+# ==============================================================================
+
+class MLP(nn.Module):
+    """
+    Simple feedforward MLP: maps (x, mu) -> scalar.
+
+    Parameters
+    ----------
+    input_dim   : d + p   (spatial dim + parameter dim)
+    hidden_dims : list of hidden layer widths, e.g. [64, 64, 64]
+    activation  : nonlinearity applied between layers (default: Tanh)
+    """
+    def __init__(
+        self,
+        input_dim: int,
+        hidden_dims: List[int] = [64, 64, 64],
+        activation: nn.Module = nn.Tanh(),
+    ):
+        super().__init__()
+        layers: List[nn.Module] = []
+        in_dim = input_dim
+        for h in hidden_dims:
+            layers.append(nn.Linear(in_dim, h))
+            layers.append(activation)
+            in_dim = h
+        layers.append(nn.Linear(in_dim, 1))   # scalar output
+        self.net = nn.Sequential(*layers)
+
+    def forward(self, xmu: torch.Tensor) -> torch.Tensor:
+        """
+        Parameters
+        ----------
+        xmu : (Nc, d+p)  — concatenation of spatial point x and parameter mu
+
+        Returns
+        -------
+        u   : (Nc, 1)
+        """
+        return self.net(xmu)
+
+
+# ==============================================================================
+# 2. Characteristic curve solver  (Algorithm 3 in the paper)
+# ==============================================================================
+
+def characteristic_foot(
+    x:          torch.Tensor,          # (Nc, d)  — query points at t^{n+1}
+    mu:         torch.Tensor,          # (Nc, p)  — parameter vectors
+    t_next:     float,                 # t^{n+1}
+    dt:         float,                 # Delta_t
+    velocity:   Callable,              # a(t, x, mu) -> (Nc, d)
+    n_substeps: int = 4,               # n_tau: number of RK4 sub-steps
+    closed_form: Optional[Callable] = None,  # exact X if available
+) -> torch.Tensor:
+    """
+    Compute the approximate characteristic foot
+        X_tilde(t^n ; t^{n+1}, x, mu)
+    i.e. backtrack x from t^{n+1} to t^n along the ODE
+        dX/ds = a(s, X, mu),   X(t^{n+1}) = x.
+
+    This corresponds to Algorithm 3 in the paper.
+
+    Returns
+    -------
+    foot : (Nc, d)
+    """
+    # --- Branch 1 / 2: exact expression available --------------------------
+    if closed_form is not None:
+        return closed_form(t_next, dt, x, mu)
+
+    # --- Branch 3: numerical RK4 integration (backwards in time) ----------
+    sub_dt = dt / n_substeps
+    foot   = x.clone()
+    t      = t_next
+
+    for _ in range(n_substeps):
+        # We integrate dX/ds = a backwards, so each step moves by -sub_dt
+        k1 = velocity(t,            foot,                 mu)
+        k2 = velocity(t - sub_dt/2, foot - sub_dt/2 * k1, mu)
+        k3 = velocity(t - sub_dt/2, foot - sub_dt/2 * k2, mu)
+        k4 = velocity(t - sub_dt,   foot - sub_dt   * k3, mu)
+        foot = foot - (sub_dt / 6.0) * (k1 + 2*k2 + 2*k3 + k4)
+        t   -= sub_dt
+
+    return foot   # shape (Nc, d)
+
+
+# ==============================================================================
+# 3. One optimization step: fit a new network to given target values
+# ==============================================================================
+
+def fit_one_step(
+    model:          MLP,
+    get_targets:    Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    domain_sampler: Callable[[int], Tuple[torch.Tensor, torch.Tensor]],
+    Nc:             int,
+    n_epochs:       int,
+    lr:             float = 1e-3,
+    device:         str   = "cpu",
+) -> float:
+    """
+    Solve the nonlinear least-squares problem (equation 3.3 in the paper):
+
+        theta^{n+1} = argmin_theta
+            (1/Nc) * sum_k [ u_theta(x_k, mu_k)
+                             - u_{theta^n}( X_tilde(t^n; t^{n+1}, x_k, mu_k) ) ]^2
+
+    The model weights are updated IN-PLACE.
+
+    Parameters
+    ----------
+    model          : the MLP whose weights will become theta^{n+1}
+                     (initialised to theta^n before calling this function)
+    get_targets    : callable(x_batch, mu_batch) -> target tensor (Nc, 1)
+                     Evaluates u_{theta^n} at the characteristic feet.
+    domain_sampler : callable(Nc) -> (x_batch (Nc,d), mu_batch (Nc,p))
+                     Uniform sampler over Omega x M  (step 7 of Algorithm 1).
+    Nc             : number of collocation points per epoch
+    n_epochs       : number of gradient steps (inner optimisation loop)
+    lr             : Adam learning rate
+    device         : torch device string
+
+    Returns
+    -------
+    final_loss : float
+    """
+    optimiser = torch.optim.Adam(model.parameters(), lr=lr)
+    loss_val  = float("inf")
+
+    for _ in range(n_epochs):
+        optimiser.zero_grad()
+
+        # Step 7: randomly sample collocation points each epoch
+        x_batch, mu_batch = domain_sampler(Nc)
+        x_batch  = x_batch.to(device)
+        mu_batch = mu_batch.to(device)
+
+        # Concatenate spatial and parameter coordinates -> model input
+        xmu = torch.cat([x_batch, mu_batch], dim=-1)   # (Nc, d+p)
+
+        # Evaluate current network (u_theta) and target (u_{theta^n} o X_tilde)
+        u_pred   = model(xmu)                           # (Nc, 1)
+        u_target = get_targets(x_batch, mu_batch)       # (Nc, 1)
+
+        # MSE loss  = (1/Nc) * sum_k (u_pred - u_target)^2
+        loss = torch.mean((u_pred - u_target) ** 2)
+        loss.backward()
+        optimiser.step()
+        loss_val = loss.item()
+
+    return loss_val
+
+
+# ==============================================================================
+# 4. Algorithm 1:  the full NSL time loop
+# ==============================================================================
+
+def neural_semi_lagrangian(
+    # --- PDE inputs (group A from your notes) --------------------------------
+    u0:             Callable,           # initial condition u0(x, mu) -> scalar
+    velocity:       Callable,           # advection field a(t, x, mu) -> (Nc, d)
+    domain_sampler: Callable,           # uniform sampler over Omega x M
+    T:              float,              # final simulation time
+    dt:             float,              # time step Delta_t
+    Nc:             int,                # number of collocation points
+    # --- Neural network architecture -----------------------------------------
+    space_dim:      int,                # d
+    param_dim:      int,                # p  (0 if non-parametric)
+    hidden_dims:    List[int] = [64, 64, 64],
+    # --- Optimisation settings -----------------------------------------------
+    n_epochs_init:  int = 1000,         # epochs for fitting the initial condition
+    n_epochs_iter:  int = 150,          # epochs per time-step (inner loop)
+    lr:             float = 1e-3,
+    # --- Characteristic curve settings ---------------------------------------
+    n_substeps:     int = 4,            # RK4 sub-steps per Delta_t
+    closed_form:    Optional[Callable] = None,  # exact characteristic if known
+    device:         str = "cpu",
+    verbose:        bool = True,
+) -> MLP:
+    """
+    Full implementation of Algorithm 1 (Neural Semi-Lagrangian method).
+
+    Returns
+    -------
+    model : MLP
+        The trained network at the final time T.
+        Evaluate the solution at any (x, mu) with model(cat([x, mu], dim=-1)).
+    """
+
+    input_dim = space_dim + param_dim
+    model     = MLP(input_dim, hidden_dims).to(device)
+
+    # ------------------------------------------------------------------
+    # STEP 3 of Algorithm 1:  Initialisation  —  fit u_{theta^0} to u0
+    # ------------------------------------------------------------------
+    def init_targets(x_batch, mu_batch):
+        """Evaluate the analytic initial condition at sampled points."""
+        with torch.no_grad():
+            vals = []
+            for xk, muk in zip(x_batch, mu_batch):
+                vals.append(u0(xk.cpu().numpy(), muk.cpu().numpy()))
+            return torch.tensor(vals, dtype=torch.float32, device=device).unsqueeze(-1)
+
+    loss = fit_one_step(
+        model, init_targets, domain_sampler,
+        Nc, n_epochs_init, lr, device
+    )
+    if verbose:
+        print(f"  Initialisation done  |  loss = {loss:.2e}")
+
+    # ------------------------------------------------------------------
+    # STEP 4-11 of Algorithm 1:  Time-stepping loop
+    # ------------------------------------------------------------------
+    t = 0.0
+    step = 0
+
+    while t < T - 1e-12:
+        t_next = min(t + dt, T)
+        step  += 1
+
+        # Freeze a copy of the current network weights so we can evaluate
+        # u_{theta^n}  while training u_{theta^{n+1}}.
+        # We do this by copying the model into a separate "old" network.
+        old_model = MLP(input_dim, hidden_dims).to(device)
+        old_model.load_state_dict(model.state_dict())
+        old_model.eval()
+
+        # ------------------------------------------------------------------
+        # STEP 5 of Algorithm 1:  Build the optimisation target
+        #
+        #   target_k = u_{theta^n}( X_tilde(t^n ; t^{n+1}, x_k, mu_k) )
+        #
+        # This function is called inside fit_one_step at every epoch so that
+        # collocation points are re-sampled each time (step 7).
+        # ------------------------------------------------------------------
+        def make_targets(x_batch, mu_batch, _t=t, _t_next=t_next):
+            """
+            Step 8 of Algorithm 1:
+                1. compute the characteristic foot from x_batch backwards to t^n
+                2. evaluate old network at that foot
+            """
+            with torch.no_grad():
+                # Step 8: compute X_tilde(t^n; t^{n+1}, x_k, mu_k)
+                foot = characteristic_foot(
+                    x_batch, mu_batch,
+                    t_next=_t_next, dt=(_t_next - _t),
+                    velocity=velocity,
+                    n_substeps=n_substeps,
+                    closed_form=closed_form,
+                )  # (Nc, d)
+
+                # Evaluate old network at the foot
+                foot_xmu = torch.cat([foot, mu_batch], dim=-1)   # (Nc, d+p)
+                return old_model(foot_xmu)                        # (Nc, 1)
+
+        # ------------------------------------------------------------------
+        # STEP 5-9 of Algorithm 1:  solve the least-squares problem
+        # ------------------------------------------------------------------
+        loss = fit_one_step(
+            model, make_targets, domain_sampler,
+            Nc, n_epochs_iter, lr, device
+        )
+
+        if verbose:
+            print(f"  t = {t_next:.4f}  (step {step})  |  loss = {loss:.2e}")
+
+        # Step 10: advance time
+        t = t_next
+
+    # ------------------------------------------------------------------
+    # STEP 12 of Algorithm 1:  return u_N(t, x, mu) = u_{theta(T)}(x, mu)
+    # ------------------------------------------------------------------
+    return model
+
+
+# ==============================================================================
+# 5. Example usage: 1D constant advection  (Section 4.1.1 of the paper)
+#    du/dt + a * du/dx = 0,  u(0,x) = exp(-(x-0.5)^2 / (2*nu^2))
+#    Exact solution: u(t,x) = u0(x - a*t)
+# ==============================================================================
+
+if __name__ == "__main__":
+    torch.manual_seed(0)
+
+    # --- Problem parameters ---------------------------------------------------
+    a_val  = 1.0          # constant advection speed
+    nu_val = 0.1          # Gaussian width
+    T_val  = 1.0          # final time
+    dt_val = 0.25         # time step  (4 time steps total, as in the paper)
+
+    # --- Domain: x in [0, 2],  no parameters (p=0) --------------------------
+    x_lo, x_hi = 0.0, 2.0
+
+    def u0_fn(x_np, mu_np):
+        return float(np.exp(-(x_np[0] - 0.5)**2 / (2 * nu_val**2)))
+
+    def velocity_fn(t, x_batch, mu_batch):
+        # Constant advection: a(t, x, mu) = a_val  for all t, x, mu
+        return torch.full_like(x_batch, a_val)   # (Nc, 1)
+
+    # Exact characteristic: X(t^n; t^{n+1}, x) = x - a * Delta_t
+    def exact_char(t_next, dt, x_batch, mu_batch):
+        return x_batch - a_val * dt              # (Nc, 1)
+
+    def sampler(Nc):
+        x   = torch.FloatTensor(Nc, 1).uniform_(x_lo, x_hi)
+        mu  = torch.zeros(Nc, 0)   # no parameters
+        return x, mu
+
+    # --- Run Algorithm 1 ------------------------------------------------------
+    print("Running NSL Algorithm 1 on 1D constant advection...")
+    final_model = neural_semi_lagrangian(
+        u0             = u0_fn,
+        velocity       = velocity_fn,
+        domain_sampler = sampler,
+        T              = T_val,
+        dt             = dt_val,
+        Nc             = 1000,
+        space_dim      = 1,
+        param_dim      = 0,
+        hidden_dims    = [40, 40, 40],
+        n_epochs_init  = 1500,
+        n_epochs_iter  = 150,
+        lr             = 1.5e-2,
+        n_substeps     = 4,
+        closed_form    = exact_char,
+        verbose        = True,
+    )
+
+    # --- Evaluate and compare to exact solution at t = T --------------------
+    x_test    = torch.linspace(x_lo, x_hi, 200).unsqueeze(-1)
+    mu_test   = torch.zeros(200, 0)
+    xmu_test  = torch.cat([x_test, mu_test], dim=-1)
+
+    with torch.no_grad():
+        u_approx = final_model(xmu_test).squeeze().numpy()
+
+    u_exact = np.exp(-(x_test.numpy().squeeze() - 0.5 - a_val * T_val)**2
+                     / (2 * nu_val**2))
+
+    l2_err = float(np.sqrt(np.mean((u_approx - u_exact)**2)))
+    print(f"\nL2 error at t = {T_val}: {l2_err:.3e}")
